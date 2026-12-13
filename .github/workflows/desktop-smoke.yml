@@ -42,7 +42,8 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # The channel can move while a runner waits in the queue (#2140).
+  # The channel can move while a runner waits in the queue (#2140): the build is resolved once and every job tests it
+  # (an explicit desktop-v<version> maps to the release that carries it, desktop-smoke-lib.mjs selectReleasePair).
   resolve:
     if: inputs.tag == '' && (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-24.04
@@ -53,6 +54,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version-file: .nvmrc
       - id: pin
         env:
           GH_TOKEN: ${{ github.token }}
