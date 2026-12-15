@@ -173,6 +173,9 @@ test('release → use → drop: the phone opens it for one task; the gateway get
   const done = await sl.approveLogin('ann', lg.id, { [it.vault.slug]: release('ann', it.vault.slug, 'phone') }, lg.rev);
   assert.equal(done.state, 'ended');
   assert.equal(done.endedBy, 'used', 'the values left the key request at once');
+  assert.deepEqual(v.connectorResults('ann', done.id), [{ name: 'gmail', mode: 'read', state: 'active' }]);
+  assert.deepEqual(v.connectorResults('bea', done.id), []);
+  assert.deepEqual(v.connectorResults('ann', 'unrelated'), []);
   const r = await call;
   assert.equal(r.result?.content[0].text, 'ran');
   const now = v.getGrant(g.id)!;
@@ -346,12 +349,22 @@ test('a renewal right after the approval ended is still sealed; an unseal that c
   assert.equal(s.findSecret('ann', 'GMAIL_EXTRA_KEY')!.vault.level, 'approval');
 });
 
-test('a seal the kit no longer has (removed, renamed, level set in a terminal) is forgotten on the next read', async () => {
+test('a seal the kit no longer has (removed, level set in a terminal) is forgotten on the next read', async () => {
   assert.equal(cs.sealOf('ann', 'drive'), 'sealed');
   assert.equal(await cs.sealWaiting(kp('ann'), [{ name: 'gmail', level: 'approval', sealed: true }, { name: 'linear', level: 'approval', sealed: true }]), true);
   assert.equal(cs.sealOf('ann', 'drive'), 'none');
   assert.equal(cs.credItem('ann', 'drive'), null);
   assert.equal(cs.sealOf('ann', 'gmail'), 'sealed', 'the others stay');
+});
+
+test('a connector renamed while sealed stays sealed and signed in under its new name: the same vault item, renamed', async () => {
+  const item = cs.credItem('ann', 'gmail')!.item.id;
+  assert.equal(await cs.sealWaiting(kp('ann'), [{ name: 'gmail-work', level: 'approval', sealed: true, was: ['gmail'] }, { name: 'linear', level: 'approval', sealed: true }]), true);
+  assert.equal(cs.sealOf('ann', 'gmail-work'), 'sealed');
+  assert.equal(cs.credItem('ann', 'gmail-work')!.item.id, item, 'kept, not sealed again or deleted');
+  assert.equal(cs.credItem('ann', 'gmail'), null);
+  assert.equal(cs.sealOf('ann', 'gmail'), 'none');
+  assert.equal(s.findSecret('ann', 'GMAIL_EXTRA_KEY')!.vault.level, 'approval', 'its keys stay at "Asks you"');
 });
 
 test('unsealable "Asks you" connector (e.g. github) approves on the computer (Touch ID) as well as the phone', async () => {
@@ -367,7 +380,10 @@ test('unsealable "Asks you" connector (e.g. github) approves on the computer (To
   assert.equal(ask.items[0].title, 'github (read only)');
 
   // Wrong token is rejected even though no secret item value is read.
-  await sl.approveLogin('ann', lg.id, { [lg.vaults[0]]: 'not-the-real-vault-token-at-all' }, lg.rev);
+  const failed = await sl.approveLogin('ann', lg.id, { [lg.vaults[0]]: 'not-the-real-vault-token-at-all' }, lg.rev);
+  assert.equal(failed.state, 'ended');
+  assert.equal(failed.endedBy, 'error');
+  assert.deepEqual(v.connectorResults('ann', failed.id), [{ name: 'github', mode: 'read', state: 'ended' }]);
   assert.equal(v.getGrant(g.id)!.state, 'ended');
   assert.equal(v.getGrant(g.id)!.endedBy, 'error');
 

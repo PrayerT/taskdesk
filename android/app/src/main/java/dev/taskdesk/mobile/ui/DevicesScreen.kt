@@ -22,7 +22,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
-import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -82,7 +81,7 @@ fun DevicesScreen(
     LaunchedEffect(net.mesh) { net.mesh?.let { mesh = it } }
     LaunchedEffect(Unit) {
         launch { loadMesh() }
-        launch { runCatching { api.places() }.onSuccess { places = it } }
+        launch { runCatching { api.places() }.onSuccess { places = it }.onFailure { if (places == null) error = it.message } }
     }
     suspend fun loadPlaces(fresh: Boolean = false) { runCatching { api.places(fresh) }.onSuccess { places = it } }
     fun placeAction(block: suspend () -> Unit) = scope.launch {
@@ -147,7 +146,7 @@ fun DevicesScreen(
         }
         networkInvite(net)
         if (places == null || mesh == null) {
-            item { CircularProgressIndicator(Modifier.padding(16.dp).size(20.dp), strokeWidth = 2.dp) }
+            if (error == null) item { SkeletonRows(4) }
         } else {
             item { EnvMapView(devices, selected, ::select, Modifier.padding(horizontal = 16.dp), onExpand = { fullMap = true }) }
             picked?.let { device ->
@@ -196,7 +195,7 @@ fun DevicesScreen(
         AlertDialog(
             onDismissRequest = { removingPlace = null },
             title = { Text(tr("Remove {name}?", "name" to pl.name)) },
-            text = { Text(tr("New sessions no longer run there. Add it again any time.")) },
+            text = { Text(tr("New chats no longer run there. Add it again any time.")) },
             confirmButton = { TextButton(onClick = { removingPlace = null; placeAction { api.removePlace(pl.id) } }) { Text(tr("Remove"), color = p.danger) } },
             dismissButton = { TextButton(onClick = { removingPlace = null }) { Text(tr("Cancel")) } },
         )
@@ -256,7 +255,7 @@ private fun EnvDeviceRows(
     val p = LocalPalette.current
     var menu by remember { mutableStateOf(false) }
     fun label(action: String): String = when (action) {
-        "use" -> if (device.isDefault) tr("Used for new sessions") else tr("Use for new sessions")
+        "use" -> if (device.isDefault) tr("Used for new chats") else tr("Use for new chats")
         "switch" -> tr("Switch to {name}", "name" to device.name)
         else -> tr("Remove")
     }
