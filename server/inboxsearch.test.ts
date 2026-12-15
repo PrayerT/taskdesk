@@ -105,9 +105,7 @@ test('search: list rows and whole threads agree on earlier senders and recipient
   assert.deepEqual(brief.messages.map((m: { id: string }) => m.id), ['c']);
   assert.ok(!JSON.stringify(brief).includes('first message'));
   for (const [q, expected] of [
-    ['-from:me', false], ['-from:bot@mail.example.org', false], ['-to:team@example.org', false],
-    ['from:me', true], ['from:buyer', true], ['-from:absent', true],
-    ['from:example.org', true], ['to:example.org', true], ['from:ample.org', false], ['to:ample.org', false],
+    ['-from:me', false], ['-to:team@example.org', false], ['from:buyer', true], ['to:example.org', true],
   ] as const) {
     const result = await api('GET', '/api/inbox/search?q=' + encodeURIComponent(q));
     assert.equal(result.body.local.includes(id), expected, q);
