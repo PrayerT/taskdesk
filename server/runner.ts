@@ -893,6 +893,11 @@ function serverMemoryWait(t: Task) {
 const retryingComputers = new Set<string | null>();
 // A late fallback must not start a second memory-held turn if another retry already started one.
 let memoryStarts = 0;
+// Memory-held turns whose computer still decides where they run (a clone can take minutes). A younger turn must not
+// take the one memory start ahead of them: they may fall back to this server and need it.
+const memoryDeciding = new Map<string, { priority: boolean; since: number }>();
+const memoryTurnAhead = (id: string, priority: boolean, since: number) =>
+  [...memoryDeciding].some(([other, o]) => other !== id && (o.priority !== priority ? o.priority : o.since < since));
 
 /** Every 20 s (and when a computer connects), retry in priority order, oldest ready turn first. */
 export async function retryPlaceWaits() {
@@ -907,8 +912,11 @@ export async function retryPlaceWaits() {
     const mayMove = (!held.by || held.by === 'person') && !held.redelivered && !held.explain;
     const computer = mayMove ? placementComputer(t)?.person : undefined;
     if (computer !== undefined && retryingComputers.has(computer)) continue;
+    const priority = isPriority(t, now);
+    // Before any queue runs: the server-only queue starts its turns at once, without awaiting anything.
+    if (computer !== undefined && held.reason === MEMORY_WAIT) memoryDeciding.set(t.id, { priority, since: held.since });
     const queue = queues.get(computer) ?? [];
-    queue.push({ id: t.id, since: held.since });
+    queue.push({ id: t.id, since: held.since, priority });
     queues.set(computer, queue);
   }
 
@@ -916,19 +924,23 @@ export async function retryPlaceWaits() {
   await Promise.all(Array.from(queues, ([computer, queue]) => retryQueue(computer, queue, starts)));
 }
 
-type WaitingTurn = { id: string; since: number };
+type WaitingTurn = { id: string; since: number; priority: boolean };
 
 async function retryQueue(computer: string | null | undefined, queue: WaitingTurn[], starts: number) {
   if (computer !== undefined) retryingComputers.add(computer);
   try {
-    for (const { id, since } of queue) {
+    for (const { id, since, priority } of queue) {
       const t = getTask(id);
-      if (!t?.placeWait || t.placeWait.since !== since || t.status === 'archived' || running.has(id) || placing.has(id)) continue;
+      if (!t?.placeWait || t.placeWait.since !== since || t.status === 'archived' || running.has(id) || placing.has(id)) {
+        memoryDeciding.delete(id);
+        continue;
+      }
       let d: PlaceDecision | null = null;
       if (computer !== undefined) {
         const attempt: Placement = {};
         placing.set(id, attempt);
         d = await placeDecision(t, t.placeWait.text).catch(() => null);
+        memoryDeciding.delete(id);
         if (placing.get(id) !== attempt) continue; // Stop or Start now won.
         placing.delete(id);
       }
@@ -940,7 +952,7 @@ async function retryQueue(computer: string | null | undefined, queue: WaitingTur
         continue;
       }
       if (held.reason === MEMORY_WAIT && (!d || d.where === 'server')) {
-        if (starts !== memoryStarts) continue;
+        if (starts !== memoryStarts || memoryTurnAhead(id, priority, since)) continue;
         if (startHeld(id, null, 'Starting on this server now that memory pressure has dropped.')) memoryStarts++;
         continue;
       }
@@ -950,7 +962,10 @@ async function retryQueue(computer: string | null | undefined, queue: WaitingTur
       else if (d.reason !== held.reason) updateTask(id, { placeWait: { ...held, reason: d.reason } });
     }
   } finally {
-    if (computer !== undefined) retryingComputers.delete(computer);
+    if (computer !== undefined) {
+      retryingComputers.delete(computer);
+      for (const { id } of queue) memoryDeciding.delete(id);
+    }
   }
 }
 

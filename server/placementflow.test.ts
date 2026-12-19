@@ -221,13 +221,14 @@ test('a waiting turn reserves the Mac while preparing its folder and frees the s
   }
 });
 
-test('a slow computer does not stall server turns or let a late clone failure spend a second memory slot', async () => {
+test('a slow computer stalls no server turn, and an older memory-held turn keeps its memory start while it clones', async () => {
   const { load, macFolder } = placement.placementDeps;
   const a = newTask();
   const other = path.join(dir, 'homes', 'td-bob', 'repo');
   fs.mkdirSync(other, { recursive: true });
   const b = store.createTask({ prompt: 'Check tests', cwd: other, model: 'claude-sonnet-4-5', owner: 'bob', createdBy: { kind: 'person', person: 'bob' } });
   const c = newTask();
+  const d = newTask();
   let pressure = true;
   let calls = 0;
   let release!: () => void;
@@ -244,35 +245,42 @@ test('a slow computer does not stall server turns or let a late clone failure sp
     await say(a.id, a.prompt);
     await asPerson('bob', () => runner.send(b.id, b.prompt, 'continue', 'person', undefined, { person: 'bob' }));
     await asPerson('ann', () => runner.send(c.id, 'wake up', 'continue', 'system'));
+    await asPerson('ann', () => runner.send(d.id, 'reminder', 'continue', 'system'));
     const now = Date.now();
-    for (const [i, t] of [a, b, c].entries()) {
+    for (const [i, t] of [a, b, c, d].entries()) {
       const held = store.getTask(t.id)!.placeWait!;
       assert.equal(held.reason, placement.MEMORY_WAIT);
-      store.updateTask(t.id, { placeWait: { ...held, since: now - 3 + i } });
+      store.updateTask(t.id, { placeWait: { ...held, since: now - 4 + i } });
     }
+    // d waits for another reason than memory: nothing on the computer holds it back.
+    store.updateTask(d.id, { placeWait: { ...store.getTask(d.id)!.placeWait!, reason: 'your computer is offline' } });
     asPerson('ann', () => saveSettings({ useMac: 'prefer' }));
     pressure = false;
     retry = runner.retryPlaceWaits();
     await until('clone started', () => calls > 0);
-    assert.equal(store.getTask(b.id)!.placeWait, null, 'another person starts before the clone finishes');
-    assert.ok(store.getTask(c.id)!.placeWait, 'one memory start per retry');
+    assert.equal(store.getTask(d.id)!.placeWait, null, 'a turn that needs no memory start goes on while the clone runs');
+    assert.ok(store.getTask(b.id)!.placeWait, 'another person’s younger turn does not take the memory start ahead of a');
+    assert.ok(store.getTask(c.id)!.placeWait, 'nor does a younger system turn');
     await runner.retryPlaceWaits();
-    assert.equal(store.getTask(c.id)!.placeWait, null, 'even the same owner’s system turn can start while the clone is pending');
-    assert.equal(calls, 1);
+    assert.ok(store.getTask(b.id)!.placeWait, 'not in a later retry either while a still clones');
+    assert.ok(store.getTask(c.id)!.placeWait);
+    assert.equal(calls, 1, 'the busy computer is not asked twice');
     release();
     await retry;
-    assert.ok(store.getTask(a.id)!.placeWait, 'the late fallback waits its turn');
+    assert.equal(store.getTask(a.id)!.placeWait, null, 'the clone failed: a starts here, first in line');
     assert.ok(texts(a.id).some((x) => x.includes('clone failed')));
-    asPerson('ann', () => saveSettings({ useMac: 'off' }));
     await runner.retryPlaceWaits();
-    assert.equal(store.getTask(a.id)!.placeWait, null);
+    assert.equal(store.getTask(b.id)!.placeWait, null, 'then the next oldest');
+    assert.ok(store.getTask(c.id)!.placeWait, 'one memory start per retry');
+    await runner.retryPlaceWaits();
+    assert.equal(store.getTask(c.id)!.placeWait, null);
   } finally {
     release();
     await retry;
     placement.placementDeps.load = load;
     placement.placementDeps.macFolder = macFolder;
     asPerson('ann', () => saveSettings({ useMac: 'busy' }));
-    for (const t of [a, b, c]) runner.stop(t.id);
+    for (const t of [a, b, c, d]) runner.stop(t.id);
   }
 });
 
