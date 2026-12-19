@@ -33,6 +33,7 @@ import { jobNameFromPrompt } from '../shared/items/originsummary.ts';
 import { isOwnFlagNotice } from '../shared/items/hiddenrows.ts';
 import type { ItemStatus, Origin } from '../shared/contracts/chatitem.gen.ts';
 import { runningThought, thinkingEvent } from './thinking.ts';
+import { codexJudgeTiming, codexOneShotText, type CodexJudgeTiming } from './codexjudge.ts';
 import { AppServerMapper, AppServerUnavailable, appServerThread, codexTransport, serverRequestAnswer, type CodexTurnEvent } from './codexturn.ts';
 import { stepSubOf } from '../web/stepsub.ts';
 import { codexChangeStats, diffStats, toolStats } from './editstats.ts';
@@ -6491,7 +6492,7 @@ function nudgedLast(taskId: string): boolean {
 }
 
 /** One question to the task's provider, no session kept: the orchestrator and the one-line summary use it. */
-async function oneShot(task: Task, o: { system: string; prompt: string; readFiles?: boolean; small?: boolean; maxTurns: number; abort?: AbortController; model?: string; judge?: boolean }): Promise<string> {
+async function oneShot(task: Task, o: { system: string; prompt: string; readFiles?: boolean; small?: boolean; maxTurns: number; abort?: AbortController; model?: string; judge?: CodexJudgeTiming }): Promise<string> {
   const p = providerOf(task);
   const fastModel = async () => (o.small && !o.model ? (await tierModelsFor(p, task.owner ?? null).catch(() => ({ fast: '' }))).fast || undefined : undefined);
   if (engineOf(p) === 'antigravity') return acpOneShot(task, `${o.system}\n\n${o.prompt}`, AGY, o.abort?.signal, { model: o.model ?? (await fastModel()), small: o.small, readFiles: o.readFiles });
@@ -6521,22 +6522,24 @@ async function oneShot(task: Task, o: { system: string; prompt: string; readFile
         sandbox: 'read-only',
       });
       try {
-        let text = '';
+        o.judge?.starting('app-server');
         const { events } = await as.runStreamed(`${o.system}\n\n${o.prompt}`, { signal: o.abort?.signal });
-        for await (const e of events) {
-          if (e.type === 'item.completed' && e.item.type === 'agent_message') text = e.item.text;
-          if (e.type === 'turn.failed') throw new Error(e.error.message);
-          if (e.type === 'error') throw new Error(e.message);
-        }
-        return text;
+        return await codexOneShotText(events, 'app-server', o.judge);
       } catch (e) {
         // An app-server that cannot run it: exec below with a fresh unit, on a copy kept young (codexfresh.ts).
         if (!(e instanceof AppServerUnavailable) || as.started) throw e;
+        o.judge?.starting();
         execUnit = `td-judge-${randomUUID().replace(/-/g, '').slice(0, 16)}`;
         if (selected.sharedFrom) await freshBeforeCopy(p, selected.sharedFrom);
       }
     } else if (selected.sharedFrom) await freshBeforeCopy(p, selected.sharedFrom);
+    o.abort?.signal.throwIfAborted();
     const thread = codexClient(task, p, config, execUnit, false, selected).client.startThread({ model, workingDirectory: task.incognito ? INCOGNITO_HOME : task.cwd, skipGitRepoCheck: true, sandboxMode: 'read-only', approvalPolicy: 'never' });
+    if (o.judge) {
+      o.judge.starting('sdk');
+      const { events } = await thread.runStreamed(`${o.system}\n\n${o.prompt}`, { signal: o.abort?.signal });
+      return codexOneShotText(events, 'sdk', o.judge);
+    }
     const r = await thread.run(`${o.system}\n\n${o.prompt}`, { signal: o.abort?.signal });
     return r.finalResponse;
   }
@@ -6793,10 +6796,23 @@ async function judge(task: Task, kind: 'ask' | 'done' | 'stop'): Promise<Decisio
   });
   const stopped = new Promise<never>((_, reject) => abort.signal.addEventListener('abort', () => reject(abort.signal.reason), { once: true }));
   stopped.catch(() => {});
+  let timing: CodexJudgeTiming | undefined;
+  // Model selection must also run inside the race. A late lookup must not launch a stopped judge.
+  const decide = async () => {
+    const p = providerOf(task);
+    if (engineOf(p) === 'codex') timing = codexJudgeTiming();
+    const fast = p.kind === 'claude' ? '' : (await tierModelsFor(p, task.owner ?? null).catch(() => ({ fast: '' }))).fast;
+    abort.signal.throwIfAborted();
+    timing?.modelReady();
+    return oneShot(task, { system: orchestratorSystem(n), prompt, judge: timing, readFiles: true, maxTurns: 10, abort, model: judgeModel(p.kind, task.model, fast) });
+  };
   try {
-    text = await Promise.race([oneShot(task, { system: orchestratorSystem(n), prompt, judge: true, readFiles: true, maxTurns: 10, abort, model: judgeModel(providerOf(task).kind, task.model, providerOf(task).kind === 'claude' ? '' : (await tierModelsFor(providerOf(task), task.owner ?? null).catch(() => ({ fast: '' }))).fast) }), timedOut, stopped]);
+    text = await Promise.race([decide(), timedOut, stopped]);
   } catch (err) {
-    if (err instanceof JudgeTimeout) return { action: 'escalate', message: '', reason: `The orchestrator did not decide within ${Math.round(JUDGE_TIMEOUT_MS / 1000)} s, so the chat waits for you.` };
+    if (err instanceof JudgeTimeout) {
+      if (timing) console.warn(`[${task.id}] Codex judge timed out ${JSON.stringify({ kind, ...timing.snapshot() })}`);
+      return { action: 'escalate', message: '', reason: `The orchestrator did not decide within ${Math.round(JUDGE_TIMEOUT_MS / 1000)} s, so the chat waits for you.` };
+    }
     if (abort.signal.aborted) return { action: 'escalate', message: '', reason: 'Stopped while the orchestrator was deciding.' };
     return { action: 'escalate', message: '', reason: `Orchestrator failed: ${err instanceof Error ? err.message : String(err)}` };
   } finally {
