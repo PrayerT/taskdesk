@@ -6491,7 +6491,7 @@ function nudgedLast(taskId: string): boolean {
 }
 
 /** One question to the task's provider, no session kept: the orchestrator and the one-line summary use it. */
-async function oneShot(task: Task, o: { system: string; prompt: string; readFiles?: boolean; small?: boolean; maxTurns: number; abort?: AbortController; model?: string }): Promise<string> {
+async function oneShot(task: Task, o: { system: string; prompt: string; readFiles?: boolean; small?: boolean; maxTurns: number; abort?: AbortController; model?: string; judge?: boolean }): Promise<string> {
   const p = providerOf(task);
   const fastModel = async () => (o.small && !o.model ? (await tierModelsFor(p, task.owner ?? null).catch(() => ({ fast: '' }))).fast || undefined : undefined);
   if (engineOf(p) === 'antigravity') return acpOneShot(task, `${o.system}\n\n${o.prompt}`, AGY, o.abort?.signal, { model: o.model ?? (await fastModel()), small: o.small, readFiles: o.readFiles });
@@ -6507,7 +6507,10 @@ async function oneShot(task: Task, o: { system: string; prompt: string; readFile
     const selected = codexAccount(task, p);
     // A shared sign-in: the app-server with the owner's token (codextokens.ts), read-only, never a copy.
     const brokered = codexBrokered(task, p, selected);
-    const brokerLaunch = brokered ? codexLaunch(task, p, {}, unit, false, brokered.selected) : null;
+    // An interrupted response can leave an assistant item in the retry history.
+    // Only expose items from a completed response to this one-shot judge.
+    const config = o.judge ? { responses: { process_mode: 'after_complete_response' } } : {};
+    const brokerLaunch = brokered ? codexLaunch(task, p, config, unit, false, brokered.selected) : null;
     let execUnit = unit;
     if (brokered && brokerLaunch?.bin) {
       const as = appServerThread(() => spawn(brokerLaunch.bin!, ['app-server', '--listen', 'stdio://'], { env: brokerLaunch.env, stdio: ['pipe', 'pipe', 'pipe'] }), {
@@ -6533,7 +6536,7 @@ async function oneShot(task: Task, o: { system: string; prompt: string; readFile
         if (selected.sharedFrom) await freshBeforeCopy(p, selected.sharedFrom);
       }
     } else if (selected.sharedFrom) await freshBeforeCopy(p, selected.sharedFrom);
-    const thread = codexClient(task, p, {}, execUnit, false, selected).client.startThread({ model, workingDirectory: task.incognito ? INCOGNITO_HOME : task.cwd, skipGitRepoCheck: true, sandboxMode: 'read-only', approvalPolicy: 'never' });
+    const thread = codexClient(task, p, config, execUnit, false, selected).client.startThread({ model, workingDirectory: task.incognito ? INCOGNITO_HOME : task.cwd, skipGitRepoCheck: true, sandboxMode: 'read-only', approvalPolicy: 'never' });
     const r = await thread.run(`${o.system}\n\n${o.prompt}`, { signal: o.abort?.signal });
     return r.finalResponse;
   }
@@ -6791,7 +6794,7 @@ async function judge(task: Task, kind: 'ask' | 'done' | 'stop'): Promise<Decisio
   const stopped = new Promise<never>((_, reject) => abort.signal.addEventListener('abort', () => reject(abort.signal.reason), { once: true }));
   stopped.catch(() => {});
   try {
-    text = await Promise.race([oneShot(task, { system: orchestratorSystem(n), prompt, readFiles: true, maxTurns: 10, abort, model: judgeModel(providerOf(task).kind, task.model, providerOf(task).kind === 'claude' ? '' : (await tierModelsFor(providerOf(task), task.owner ?? null).catch(() => ({ fast: '' }))).fast) }), timedOut, stopped]);
+    text = await Promise.race([oneShot(task, { system: orchestratorSystem(n), prompt, judge: true, readFiles: true, maxTurns: 10, abort, model: judgeModel(providerOf(task).kind, task.model, providerOf(task).kind === 'claude' ? '' : (await tierModelsFor(providerOf(task), task.owner ?? null).catch(() => ({ fast: '' }))).fast) }), timedOut, stopped]);
   } catch (err) {
     if (err instanceof JudgeTimeout) return { action: 'escalate', message: '', reason: `The orchestrator did not decide within ${Math.round(JUDGE_TIMEOUT_MS / 1000)} s, so the chat waits for you.` };
     if (abort.signal.aborted) return { action: 'escalate', message: '', reason: 'Stopped while the orchestrator was deciding.' };
